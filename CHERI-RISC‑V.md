@@ -6,6 +6,7 @@ cd llvm-project
 mkdir build
 cd build
 cmake .. -G Ninja -DBUILD_SHARED_LIBS=ON -DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD=RISCV -DLLVM_ENABLE_PROJECTS="llvm;clang;lld"
+ninja
 ```
 
 # Using Clang
