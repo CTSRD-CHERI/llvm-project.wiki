@@ -14,8 +14,8 @@ void test(uintcap_t value) {
     do_something(buffer);
 }
 ```
-If `buffer` happens to be is aligned to `alignof(void*__capability)` (i.e. 16 bytes or 32 for CHERI256) at runtime then a call to `memcpy()` will
-result in the tag bits being copied because it will use `csc`/`clc`. However, if it is only aligned to four or eight bytes, then `memcpy()` will end up using `clw` or `cld` instructions and produce a byte-by-byte indetical copy of the capability but without the tag bit set.
+If `buffer` happens to be aligned to `alignof(void*__capability)` (i.e. 16 bytes or 32 for CHERI256) at runtime then a call to `memcpy()` will
+result in the tag bits being copied because `memcpy()` will use `csc`/`clc`. However, if it is only aligned to four or eight bytes, then `memcpy()` will end up using `clw` or `cld` instructions and produce a byte-by-byte indetical copy of the capability but without the tag bit set.
 
 ## Efficiency
 If you use memcpy() with a source type containing capability to a buffer that the compiler cannot statically prove to be at least capability aligned, it will not be able to expand the memcpy() in a sequence of loads and stores.
