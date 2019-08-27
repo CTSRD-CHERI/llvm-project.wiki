@@ -18,15 +18,16 @@ If `buffer` happens to be aligned to `alignof(void*__capability)` (i.e. 16 bytes
 result in the tag bits being copied because `memcpy()` will use `csc`/`clc`. However, if it is only aligned to four or eight bytes, then `memcpy()` will end up using `clw` or `cld` instructions and produce a byte-by-byte indetical copy of the capability but without the tag bit set.
 
 ## Efficiency
-If you use memcpy() with a source type containing capability to a buffer that the compiler cannot statically prove to be at least capability aligned, it will not be able to expand the memcpy() in a sequence of loads and stores.
-Even if it is only 16 bytes of data being copied.
+If you use memcpy() with a source type containing capability to copy to a buffer that the compiler cannot statically prove to be at least capability aligned, the compiler will not be able to expand the `memcpy()` to a sequence of loads and stores (even for a single capability-size copy).
+This extra function call can cause performance degradation, however, emitting the `clc`/`csc` unconditionally could result in traps at runtime.
+As `memcpy()` must work with unaligned data, this is not an option and we instead warn for potentially tag-stripping copies.
 
 ## Cases that cannot be diagnosed
 ```
 void* my_copy(void* dst, void* src) {
     // The following could be expanded inline by the compiler and strip tags.
-    // Possible since the size is a constant and small enough to be expanded
-    // in a few instructions. 
+    // This is possible since the size is a constant and small enough to be
+    // expanded in a few instructions. 
     return memcpy(dst, src, sizeof(uincap_t));
 }
 ```
