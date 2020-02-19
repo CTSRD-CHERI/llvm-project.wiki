@@ -123,4 +123,80 @@ Once you have found the right IR target, the LLVM IR input will be in the same d
 
 # Step 3: Run bugpoint
 
-Now that you have the LLVM IR input (we will assume it's called reproducer-O1.ll here), you can start using the [LLVM bugpoint tool](http://llvm.org/docs/CommandGuide/bugpoint.html) (more docs can be found [here](http://llvm.org/docs/Bugpoint.html))
+Now that you have the LLVM IR input (we will assume it's called reproducer-O1.ll here), you can start using the [LLVM bugpoint tool](http://llvm.org/docs/CommandGuide/bugpoint.html) (more docs can be found [here](http://llvm.org/docs/Bugpoint.html)).
+
+The command line options of bugpoint are quite difficult to use (it took me many hours to initially figure out how to do this miscompilation debugging), so I've written some scripts to make this easier.
+
+We make use of the --run-custom flag to pass a custom script for running the compiled binary remotely.
+
+To do this we need two helper scripts.
+
+The first script is run-bugpoint.sh (make sure to set LLVM_BINDIR and adjust the -opt-args flags).
+Since we are compiling for CHERI-MIPS in this example, we need to pass `-mtriple=mips64c128-unknown-freebsd13-purecap -mcpu=cheri128 -mattr=+cheri128` to `opt` in order to compile for the right target architecture.
+
+```sh
+#!/bin/sh
+set -xe
+# bugpoint searches for tools in $PATH
+if [ ! -e "$LLVM_BINDIR/opt" ]; then
+   echo "FATAL: cannot find opt command. Please set $LLVM_BINDIR"
+fi
+export PATH=$LLVM_BINDIR:$PATH
+# Select the set of passes to debug for miscompilation (default to -O3). This can be any valid argument to the opt tool
+# passes=-O2
+# passes="-simplifycfg -memcpyopt"
+passes=-O3
+bugpoint -verbose-errors $passes ./input.ll -compile-command /usr/bin/false --safe-run-custom --run-custom -exec-command $(pwd)/run_remote.sh --opt-args -mtriple=mips64c128-unknown-freebsd13-purecap -mcpu=cheri128 -mattr=+cheri128
+```
+
+**TODO**: integrate this with the makefile
+
+We tell bugpoint to not attempt to compile the .ll file (we do that as part of of the -run-custom script).
+
+**TODO:** I can't remember why I had to do that
+
+The run-custom script takes care of compiling, uploading and running the test binary based on the (partially) optimized input that bugpoint passes to it.
+It is important that we treat cases where we fail to compile the input (e.g. due to linker errors when building the executable) as a "success", i.e., returning zero since otherwise `bugpoint` will assume that this invalid input is actually an interesting test case and reduce it to an empty IR file.
+
+The script can be a lot faster if you can avoid the SCP overhead by using a NFS/SMB network share.
+This is significant for CHERI since the SSH authentication overhead is significant on a slow QEMU VM. Using a network file system allows us to avoid one authentication (the scp step) and only execute the binary.
+
+
+## Step 3a: Validate that the remote_run script works
+
+If the run_remote.py script is not working as expected, bugpoint will not produce useful output. Try executing `sh -x ./run_remote.sh reproducer-O1.ll; echo $?`. If this prints a non-zero exit status it is likely that some of the flags are wrong.
+
+One potential error that happened to me was using a network file system but forgetting to mount it after rebooting the guest VM. The command output will show something like `/nfsroot//tmp/bugpoint-test.exe: Command not found.`
+
+Another useful step for sanity checking (if the -O3 LLVM IR is broken), is to run `sh -x ./run_remote.sh reproducer-O1.ll; echo $?`.
+
+## Step 3b WAAAAIIIT (possibly a very long time)
+
+Run `LLVM_BINDIR=/path/to/llvm sh ./run_bugpoint.sh reproducer-O1.ll` and wait for bugpoint to complete. It should print the pass that causes the problem and try to produce a minimal IR file by optimizing individual functions and basic blocks with the broken pass until a minimal output has been produced.
+
+If bugpoint starts debugging a code generator crash instead, see the next section for some common problems.
+
+
+## Step 3c: bugpoint not working? Some possible solutions
+
+One problem that often happens is that bugpoint cannot detect that you are debugging a miscompilation, prints `bugpoint can't help you with your problem!` and starts trying to debug a code generator crash.
+```
+*** Checking the code generator...
+
+*** Output matches: Debugging miscompilation!
+
+*** Optimized program matches reference output!  No problem detected...
+bugpoint can't help you with your problem!
+```
+
+In that case it makes sense to check if the reference output is as expected.
+For example, in one case I was getting a -Werror failure for the reference program, so the broken problem produces the same output.
+
+```
+[0;1;31merror: [0moverriding the module target triple with mips64c128-unknown-freebsd13.0-purecap [-Werror,-Woverride-module][0m
+1 error generated.
+Compiling test binary...
+FAILED TO COMPILE
+```
+
+
