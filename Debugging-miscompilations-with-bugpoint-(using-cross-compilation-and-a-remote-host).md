@@ -22,7 +22,7 @@ Ideally, you then create a pre-processed reproducer from that (or use the Makefi
 
 # Step 2: Validate the reproducer works
 
-The following Makefile can be used to verify that the reproducer works
+For creating the reproducer I use the following Makefile to verify that the reproducer works.
 ```Makefile
 
 all: broken-reproducer.exe good-reproducer.exe
@@ -35,10 +35,17 @@ SSH_HOSTNAME?=cheribsd
 GOOD_OPTFLAGS=-O1
 BROKEN_OPTFLAGS=-O2
 
+# Compiler and compile flags
 CC=$(CHERI_SDK_ROOT)/bin/clang
+OPT_BIN=$(CHERI_SDK_ROOT)/bin/opt
 CFLAGS= -target cheri-unknown-freebsd13.0 -integrated-as -fcolor-diagnostics -mcpu=beri -fuse-ld=lld -Qunused-arguments -target cheri-unknown-freebsd13.0 --sysroot=$(CHERI_SYSROOT) -B$(CHERI_SYSROOT)/usr/bin -ftls-model=local-exec -ftls-model=initial-exec -ftls-model=initial-exec -O -pipe -G0 -mcpu=beri -EB -mabi=purecap -integrated-as -fpic -cheri-cap-table-abi=pcrel -Wno-deprecated-declarations -cheri=128 -mstack-alignment=16 -D__LP64__=1 -Qunused-arguments -Werror=cheri-bitwise-operations -msoft-float   -DNO__SCCSID -DNO__RCSID -I$(CHERI_CHERIBSD)/lib/libc/include -I$(CHERI_CHERIBSD)/include -I$(CHERI_CHERIBSD)/lib/libc/mips -DNLS  -D__DBINTERFACE_PRIVATE -I$(CHERI_CHERIBSD)/contrib/gdtoa -DNO_COMPAT7 -I$(CHERI_CHERIBSD)/contrib/libc-vis -DINET6 -I$(CHERI_CHERIBSD)/lib/libc/resolv -D_ACL_PRIVATE -DPOSIX_MISTAKE -I$(CHERI_CHERIBSD)/lib/libmd -I$(CHERI_CHERIBSD)/contrib/jemalloc/include -DMALLOC_PRODUCTION -I$(CHERI_CHERIBSD)/contrib/tzcode/stdtime -I$(CHERI_CHERIBSD)/lib/libc/stdtime -I$(CHERI_CHERIBSD)/lib/libc/locale -DBROKEN_DES -DPORTMAP -DDES_BUILTIN -I$(CHERI_CHERIBSD)/lib/libc/rpc -I$(CHERI_CHERIBSD)/lib/libc/mips/softfloat  -I$(CHERI_CHERIBSD)/lib/libc/softfloat -DSOFTFLOAT_FOR_GCC -DYP -DSYMBOL_VERSIONING -g -MD  -MF.depend.getaddrinfo.o -MTgetaddrinfo.o -std=gnu99 -Wno-format-zero-length -nobuiltininc -Wsystem-headers -Werror -Wall -Wno-format-y2k -Wno-uninitialized -Wno-pointer-sign -Wno-error=pass-failed -Wno-error=misleading-indentation -Wno-empty-body -Wno-string-plus-int -Wno-unused-const-variable -Wno-tautological-compare -Wno-unused-value -Wno-parentheses-equality -Wno-unused-function -Wno-enum-conversion -Wno-unused-local-typedef -Wno-address-of-packed-member -Wno-switch -Wno-switch-enum -Wno-knr-promoted-parameter  -Qunused-arguments -I$(CHERI_CHERIBSD)/lib/libutil -I$(CHERI_CHERIBSD)/lib/msun/mips -I$(CHERI_CHERIBSD)/lib/msun/src -I$(CHERI_CHERIBSD)/lib/libc/net
 CFLAGS+=-Wno-unused-variable -Wunused-function
+LDFLAGS=-lc++
 
+.PHONY: echo-ir-compile-command
+echo-ir-compile-command:
+	@if [ -z "$(INPUT_FILE)" ] || [ -z "$(OUTPUT_FILE)" ]; then echo "Must set INPUT_FILE and OUTPUT_FILE"; false; fi
+	@echo "$(CC) $(CFLAGS) $(GOOD_OPTFLAGS) $(LDFLAGS) -o $(OUTPUT_FILE) -x ir $(INPUT_FILE)"
 
 reproducer.preprocessed.c: reproducer.c Makefile
 	$(CC) $(CFLAGS) -E - -o $@ reproducer.c
@@ -53,29 +60,35 @@ reproducer-O1.ll: reproducer.c Makefile
 	$(CC) $(CFLAGS) -O1 -disable-llvm-optzns -emit-llvm -S -o $@ reproducer.c
 reproducer-O2.ll: reproducer.c Makefile
 	$(CC) $(CFLAGS) -O2 -disable-llvm-optzns -emit-llvm -S -o $@ reproducer.c
-reproducer-03.ll: reproducer.c Makefile
+reproducer-O3.ll: reproducer.c Makefile
 	$(CC) $(CFLAGS) -O3 -disable-llvm-optzns -emit-llvm -S -o $@ reproducer.c
 
 broken-reproducer.exe: reproducer.c Makefile
-	$(CC) $(CFLAGS) $(BROKEN_OPTFLAGS) -o $@ reproducer.c
+	$(CC) $(CFLAGS) $(BROKEN_OPTFLAGS) $(LDFLAGS) -o $@ reproducer.c
 good-reproducer.exe:  reproducer.c Makefile
-	$(CC) $(CFLAGS) $(GOOD_OPTFLAGS) -o $@ reproducer.c
+	$(CC) $(CFLAGS) $(GOOD_OPTFLAGS) $(LDFLAGS) -o $@ reproducer.c
 
 broken-reproducer-from-%-ir.exe: reproducer-%.ll Makefile
-	$(CC) $(CFLAGS) $(BROKEN_OPTFLAGS) -o $@ -x ir $<
+	$(CC) $(CFLAGS) $(BROKEN_OPTFLAGS) $(LDFLAGS) -o $@ -x ir $<
 good-reproducer-from-%-ir.exe: reproducer-%.ll Makefile
-	$(CC) $(CFLAGS) $(GOOD_OPTFLAGS) -o $@ -x ir $<
+	$(CC) $(CFLAGS) $(GOOD_OPTFLAGS) $(LDFLAGS) -o $@ -x ir $<
+
+LLVM_OPTFLAGS?=-O3
+good-reproducer-%-with-opt.exe: reproducer-%.ll Makefile
+	$(OPT_BIN) -S $(LLVM_OPTFLAGS) -o $<.opt3.ll $<
+	$(CC) $(CFLAGS) $(GOOD_OPTFLAGS) $(LDFLAGS) -o $@ -x ir $<.opt3.ll
 
 # Force TTY allocation with -tt to report the right exit code
 RUN_TARGETS=run-good-reproducer run-broken-reproducer \
 	run-good-reproducer-from-O0-ir run-broken-reproducer-from-O0-ir \
 	run-good-reproducer-from-O1-ir run-broken-reproducer-from-O1-ir \
 	run-good-reproducer-from-O2-ir run-broken-reproducer-from-O2-ir \
-	run-good-reproducer-from-O3-ir run-broken-reproducer-from-O3-ir
+	run-good-reproducer-from-O3-ir run-broken-reproducer-from-O3-ir \
+	run-good-reproducer-O1-with-opt run-good-reproducer-O0-with-opt
+.PHONY: $(RUN_TARGETS)
 $(RUN_TARGETS): run-%: %.exe
 	scp -q "$^" "$(SSH_HOSTNAME):/tmp/$<"
 	ssh -tt $(SSH_HOSTNAME) -- "/tmp/$<"; echo "Exit code was $$?"
-
 ```
 
 ## Step 2a: SSH setup
@@ -138,15 +151,21 @@ Since we are compiling for CHERI-MIPS in this example, we need to pass `-mtriple
 #!/bin/sh
 set -xe
 # bugpoint searches for tools in $PATH
-if [ ! -e "$LLVM_BINDIR/opt" ]; then
+if ! test -e "$LLVM_BINDIR/opt"; then
    echo "FATAL: cannot find opt command. Please set $LLVM_BINDIR"
+   exit 1
 fi
+if ! test -e "$LLVM_BINDIR/bugpoint"; then
+   echo "FATAL: cannot find bugpoint command. Please set $LLVM_BINDIR"
+   exit 1
+fi
+input_file=$1
 export PATH=$LLVM_BINDIR:$PATH
 # Select the set of passes to debug for miscompilation (default to -O3). This can be any valid argument to the opt tool
 # passes=-O2
 # passes="-simplifycfg -memcpyopt"
 passes=-O3
-bugpoint -verbose-errors $passes ./input.ll -compile-command /usr/bin/false --safe-run-custom --run-custom -exec-command $(pwd)/run_remote.sh --opt-args -mtriple=mips64c128-unknown-freebsd13-purecap -mcpu=cheri128 -mattr=+cheri128
+bugpoint -verbose-errors $passes "$input_file" -compile-command /usr/bin/false --safe-run-custom --run-custom -exec-command $(pwd)/run_remote.py --opt-args -mcpu=cheri128 -mattr=+cheri128
 ```
 
 **TODO**: integrate this with the makefile
@@ -174,6 +193,20 @@ Another useful step for sanity checking (if the -O3 LLVM IR is broken), is to ru
 
 Run `LLVM_BINDIR=/path/to/llvm sh ./run_bugpoint.sh reproducer-O1.ll` and wait for bugpoint to complete. It should print the pass that causes the problem and try to produce a minimal IR file by optimizing individual functions and basic blocks with the broken pass until a minimal output has been produced.
 
+The output should look like the following:
+```
+Generating reference output from raw program: 
+Reference output is: bugpoint.reference.out-48bc76b
+
+*** Checking the code generator...
+
+*** Output matches: Debugging miscompilation!
+Checking to see if '' compiles correctly:  yup.
+Checking to see if '-ee-instrument -tbaa -scoped-noalias -simplifycfg -sroa -early-cse -lower-expect -forceattrs -tbaa -scoped-noalias -inferattrs -callsite-splitting -ipsccp -called-value-propagation -attributor -globalopt -mem2reg -deadargelim -instcombine -simplifycfg -globals-aa -prune-eh -inline -functionattrs -argpromotion -sroa -early-cse-memssa -speculative-execution -jump-threading -correlated-propagation -simplifycfg -aggressive-instcombine -instcombine -libcalls-shrinkwrap -pgo-memop-opt -tailcallelim -simplifycfg -reassociate -loop-rotate -licm -loop-unswitch -simplifycfg -instcombine -indvars -loop-idiom -loop-deletion -loop-unroll -mldst-motion -gvn -memcpyopt -sccp -bdce -instcombine -jump-threading -correlated-propagation -dse -licm -adce -simplifycfg -instcombine -barrier -elim-avail-extern -rpo-functionattrs -globalopt -globaldce -globals-aa -float2int -lower-constant-intrinsics -loop-rotate -loop-distribute -loop-vectorize -loop-load-elim -instcombine -simplifycfg -instcombine -loop-unroll -instcombine -licm -transform-warning -alignment-from-assumptions -strip-dead-prototypes -globaldce -constmerge -loop-sink -instsimplify -div-rem-pairs -simplifycfg' compiles correctly:  nope.
+Checking to see if '-indvars -loop-idiom -loop-deletion -loop-unroll -mldst-motion -gvn -memcpyopt -sccp -bdce -instcombine -jump-threading -correlated-propagation -dse -licm -adce -simplifycfg -instcombine -barrier -elim-avail-extern -rpo-functionattrs -globalopt -globaldce -globals-aa -float2int -lower-constant-intrinsics -loop-rotate -loop-distribute -loop-vectorize -loop-load-elim -instcombine -simplifycfg -instcombine -loop-unroll -instcombine -licm -transform-warning -alignment-from-assumptions -strip-dead-prototypes -globaldce -constmerge -loop-sink -instsimplify -div-rem-pairs -simplifycfg' compiles correctly:  yup.
+Checking to see if '-ee-instrument -tbaa -scoped-noalias -simplifycfg -sroa -early-cse -lower-expect -forceattrs -tbaa -scoped-noalias -inferattrs -callsite-splitting -ipsccp -called-value-propagation -attributor -globalopt -mem2reg -deadargelim -instcombine -simplifycfg -globals-aa -prune-eh -inline -functionattrs -argpromotion -sroa -early-cse-memssa -speculative-execution -jump-threading -correlated-propagation -simplifycfg -aggressive-instcombine -instcombine -libcalls-shrinkwrap -pgo-memop-opt -tailcallelim -simplifycfg -reassociate -loop-rotate -licm -loop-unswitch -simplifycfg -instcombine' compiles correctly:  yup.
+```
+
 If bugpoint starts debugging a code generator crash instead, see the next section for some common problems.
 
 
@@ -199,4 +232,65 @@ Compiling test binary...
 FAILED TO COMPILE
 ```
 
+
+
+### run_remote.py:
+```python
+#!/usr/bin/env python3
+import subprocess
+import sys
+import shlex
+import datetime
+import os
+from pathlib import Path
+
+# Adjust these variables as required
+NFS_DIR_ON_HOST = Path.home() / "cheri/output/rootfs128/"
+NFS_DIR_IN_GUEST = "/nfsroot"
+SSH_HOST = "cheribsd"
+LOG = Path(__file__).parent / ("log-" + str(datetime.datetime.now()) + "-pid" + str(os.getpid()) + ".txt")
+
+
+def main():
+    ## Main script body
+    input_ll = sys.argv[1]
+    exe_name = "bugpoint-test.exe"
+    output_exe = Path(exe_name).absolute()
+    exepath_in_shared_dir_rel = "tmp/" + exe_name
+    host_nfs_exepath = NFS_DIR_ON_HOST / exepath_in_shared_dir_rel
+    guest_nfs_exepath = Path(NFS_DIR_IN_GUEST, exepath_in_shared_dir_rel)
+
+
+    print("Compiling test binary...")
+    subprocess.check_call(["rm", "-f", str(output_exe)])
+    compile_command = subprocess.check_output(["make", "-C", Path(__file__).parent,
+                                               "INPUT_FILE=" + str(input_ll),
+                                               "OUTPUT_FILE=" + str(output_exe),
+                                               "echo-ir-compile-command"]).decode().strip()
+    compile_command += " -Wno-error"    # Avoid random compilation failures
+    # print("Running", compile_command)
+    if subprocess.call(compile_command, shell=True) != 0:
+      print("FAILED TO COMPILE")
+      sys.exit(0)  # Failed to compile -> not and interesting test case
+
+    print("Running test binary...")
+    # TODO: handle the non-NFS case where we have to upload first
+    subprocess.check_call(["cp", "-f", str(output_exe), str(host_nfs_exepath)])
+    result = subprocess.run(["ssh", "-tt", SSH_HOST, "--", str(guest_nfs_exepath)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # TODO: could check stuff here
+    print(result.stdout.decode().strip())  # Print the expected output
+    print("EXIT CODE =", result.returncode)
+
+    LOG.write_bytes(result.stdout)
+    sys.exit(result.returncode)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        print("GOT EXCEPTION!!", e)
+        LOG.write_text(str(e))
+        sys.exit(0)  # not interesting test case, but should be debugged
+```
 
