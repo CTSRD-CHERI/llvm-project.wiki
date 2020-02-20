@@ -408,8 +408,217 @@ The `@llvm.cheri.cap.diff.i64` intrinsic is used for pointer subtraction, so rem
 ## Follow the ptrint lead:
 
 To see where the ptrtoint is being created, I set a breakpoint in the two constructors of `PtrToIntInst`
+Command to run: `-mtriple=cheri-unknown-freebsd -mcpu=cheri128 -mattr=+cheri128 -S -memdep -basicaa -gvn -o /Users/alex/cheri/llvm-project/llvm/test/CodeGen/Mips/gvn-miscompile.ll.gvn.withloads /Users/alex/cheri/llvm-project/llvm/test/CodeGen/Mips/gvn-miscompile.ll -debug -enable-pre=false -enable-load-pre=false -gvn-max-recurse-depth=2 -gvn-max-num-deps=2 -gvn-propagate-equality=false -gvn-process-loads=true`
 
-## False alarm :(
+Turns out this is caused by getStoreValueForLoadHelper:
+```
+llvm::IRBuilder<llvm::ConstantFolder, llvm::IRBuilderDefaultInserter>::CreatePtrToInt(llvm::Value*, llvm::Type*, llvm::Twine const&) IRBuilder.h:2106
+llvm::Value* llvm::VNCoercion::getStoreValueForLoadHelper<llvm::Value, llvm::IRBuilder<llvm::ConstantFolder, llvm::IRBuilderDefaultInserter> >(llvm::Value*, unsigned int, llvm::Type*, llvm::IRBuilder<llvm::ConstantFolder, llvm::IRBuilderDefaultInserter>&, llvm::DataLayout const&) VNCoercion.cpp:489
+llvm::VNCoercion::getStoreValueForLoad(llvm::Value*, unsigned int, llvm::Type*, llvm::Instruction*, llvm::DataLayout const&) VNCoercion.cpp:517
+llvm::gvn::AvailableValue::MaterializeAdjustedValue(llvm::LoadInst*, llvm::Instruction*, llvm::GVN&) const GVN.cpp:794
+llvm::GVN::processLoad(llvm::LoadInst*) GVN.cpp:1639
+llvm::GVN::processInstruction(llvm::Instruction*) GVN.cpp:2051
+llvm::GVN::processBlock(llvm::BasicBlock*) GVN.cpp:2238
+llvm::GVN::iterateOnFunction(llvm::Function&) GVN.cpp:2563
+llvm::GVN::runImpl(llvm::Function&, llvm::AssumptionCache&, llvm::DominatorTree&, llvm::TargetLibraryInfo const&, llvm::AAResults&, llvm::MemoryDependenceResults*, llvm::LoopInfo*, llvm::OptimizationRemarkEmitter*) GVN.cpp:2193
+llvm::gvn::GVNLegacyPass::runOnFunction(llvm::Function&) GVN.cpp:2743
+llvm::FPPassManager::runOnFunction(llvm::Function&) LegacyPassManager.cpp:1483
+llvm::FPPassManager::runOnModule(llvm::Module&) LegacyPassManager.cpp:1519
+(anonymous namespace)::MPPassManager::runOnModule(llvm::Module&) LegacyPassManager.cpp:1584
+llvm::legacy::PassManagerImpl::run(llvm::Module&) LegacyPassManager.cpp:1696
+llvm::legacy::PassManager::run(llvm::Module&) LegacyPassManager.cpp:1727
+main opt.cpp:937
+start 0x00007fff6afd23d5
+start 0x00007fff6afd23d5
+```
 
-Turns out the problem here was caused by me compiling CHERI128 LLVM IR with an opt assume 256-bit capabilities. As by that time the IR has already encoded various assumptions, the resulting output is clearly invalid.
-Back to step 7.
+We also see the debug output contains various statements like this:
+```
+GVN COERCED NONLOCAL VAL:
+Offset: 4    %tmp34 = load i8 addrspace(200)*, i8 addrspace(200)* addrspace(200)* %tmp33, align 16
+  %2 = trunc i64 %1 to i32
+```
+
+My guess now is that it assumes a store of a pointer value can be forwarded to a load of an integer value.
+This seems like the code is either using unions or storing to buffers using capabilities and loading back integers.
+
+Let's have a look at what %tmp33 is:
+`%tmp33 = bitcast %2 addrspace(200)* %ai to i8 addrspace(200)* addrspace(200)*`
+and %2 is `%2 = type { i32, i32, i32, i32, i32, i8 addrspace(200)*, %3 addrspace(200)*, %2 addrspace(200)* }`.
+So it does indeed seem like we are loading multiple integers from somewhere that a capability was stored to.
+Let's rename the type to make it more obvious in the IR.
+
+Inside AvailableValue::MaterializeAdjustedValue() the load instruction is `%tmp58 = load i32, i32 addrspace(200)* %ai_family, align 4, !tbaa !14`, i.e. loading the second field from our suspicious type (a socket union?)
+
+```
+  %ai_flags = getelementptr inbounds %suspicious_type, %suspicious_type addrspace(200)* %ai, i64 0, i32 0
+  %ai_family = getelementptr inbounds %suspicious_type, %suspicious_type addrspace(200)* %ai, i64 0, i32 1
+  %ai_socktype = getelementptr inbounds %suspicious_type, %suspicious_type addrspace(200)* %ai, i64 0, i32 2
+  %ai_protocol = getelementptr inbounds %suspicious_type, %suspicious_type addrspace(200)* %ai, i64 0, i32 3
+  %ai_canonname = getelementptr inbounds %suspicious_type, %suspicious_type addrspace(200)* %ai, i64 0, i32 5
+```
+
+Looking at the C code, this is a
+```c
+struct addrinfo {
+        int     ai_flags;       /* AI_PASSIVE, AI_CANONNAME, AI_NUMERICHOST */
+        int     ai_family;      /* AF_xxx */
+        int     ai_socktype;    /* SOCK_xxx */
+        int     ai_protocol;    /* 0 or IPPROTO_xxx for IPv4 and IPv6 */
+        socklen_t ai_addrlen;   /* length of ai_addr */
+        char    *ai_canonname;  /* canonical name for hostname */
+        struct  sockaddr *ai_addr;      /* binary address */
+        struct  addrinfo *ai_next;      /* next structure in linked list */
+};
+```
+which matches the LLVM IR type `%2 = type { i32, i32, i32, i32, i32, i8 addrspace(200)*, %3 addrspace(200)*, %2 addrspace(200)* }`
+
+# BUG FOUND:
+
+By looking at the generated IR we can also see that the new GVN-created sequence is incorrect:
+```LLVM
+  %ai = alloca %suspicious_type, align 16, addrspace(200)
+  %tmp33 = bitcast %2 addrspace(200)* %ai to i8 addrspace(200)* addrspace(200)*
+  %tmp34 = load i8 addrspace(200)*, i8 addrspace(200)* addrspace(200)* %tmp33, align 16
+  %0 = ptrtoint i8 addrspace(200)* %tmp34 to i64 ; INCORRECT transformation (does not transfer all bits)
+  %1 = lshr i64 %0, 64   ; Shift right by 64 to get field #2
+  %2 = trunc i64 %1 to i32 ; truncate to drop the high bits
+```
+
+This shows that GVN is attempting to forward the bits of the previous capability-size load to the individual sub-fields.
+However, LLVM is converting the 128-bit capability to an i64 using ptrtoint. For CHERI-MIPS this yields the the address field which is bits 64-127 of the capability (CHERI-MIPS is big-endian).
+
+This is clearly incorrect and we have to fix this optimization.
+
+# Creating a minimal test case
+
+Now that I have found the bug, I could create a minimal test case by hand, but there is an easier solution:
+Insert an assertion when the incorrect value is being generated and then use my testcase reduction script `[creduce_crash_testcase.py](https://github.com/CTSRD-CHERI/llvm-project/blob/master/clang/utils/creduce_crash_testcase.py)` on the bugpoint-generated input.
+
+Note: Don't confuse this script with creduce-clang-crash.py which is a similar script that upstream added (taking some of my script code but not adding all the features).
+
+I therefore added
+```
+  // Check that this did not change the size of the value:
+  assert(DL.getTypeSizeInBits(SrcVal->getType()) == StoreSize &&
+         "Size of stored value should not change");
+```
+to getStoreValueForLoadHelper() in VNCoersion.cpp and as expected the input now crashes.
+
+In order to get a minimal test case, I can now run
+`/Users/alex/cheri/llvm-project/cmake-build-debug/bin/creduce_crash_testcase.py /Users/alex/cheri/llvm-project/llvm/test/CodeGen/Mips/gvn-miscompile.ll --reduce-tool llvm-reduce`
+Note: --reduce-tool=bugpoint or --reduce-tool=creduce would also work.
+
+After a few minutes llvm-reduce gives me the following test case:
+
+```LLVM
+; RUN: %cheri_opt -mcpu=cheri128 -mattr=+cheri128 -S -memdep -basicaa -gvn -o %s.gvn.withloads -debug -enable-pre=false -enable-load-pre=false -gvn-max-recurse-depth=2 -gvn-max-num-deps=2 -gvn-propagate-equality=false -gvn-process-loads=true %s
+; ModuleID = '/Users/alex/cheri/llvm-project/llvm/test/CodeGen/Mips/gvn-miscompile-reduce.ll'
+source_filename = "reproducer.c"
+target datalayout = "E-m:e-pf200:128:128:128:64-i8:8:32-i16:16:32-i64:64-n32:64-S128-A200-P200-G200"
+target triple = "cheri-unknown-freebsd"
+
+%0 = type { i32, i32, i32, i32 }
+%1 = type { i8 addrspace(200)*, i32 (i8 addrspace(200)*, i8 addrspace(200)*, i8 addrspace(200)*) addrspace(200)*, i8 addrspace(200)* }
+%2 = type { i8, i8, [14 x i8] }
+%suspicious_type = type { i32, i32, i32, i32, i32, i8 addrspace(200)*, %2 addrspace(200)*, %suspicious_type addrspace(200)* }
+
+@explore = external dso_local unnamed_addr addrspace(200) constant [16 x %0], align 4
+@.str = external dso_local unnamed_addr addrspace(200) constant [3 x i8], align 1
+@in6_addrany = external dso_local addrspace(200) constant [16 x i8], align 1
+@in6_loopback = external dso_local addrspace(200) constant [16 x i8], align 1
+@in_addrany = external dso_local addrspace(200) constant [4 x i8], align 1
+@in_loopback = external dso_local addrspace(200) constant [4 x i8], align 1
+@afdl = external dso_local addrspace(200) constant [4 x { i32, i32, i32, i32, i8 addrspace(200)*, i8 addrspace(200)*, i32 }], align 16
+@.str.4 = external dso_local unnamed_addr addrspace(200) constant [4 x i8], align 1
+@.str.5 = external dso_local unnamed_addr addrspace(200) constant [4 x i8], align 1
+@.str.6 = external dso_local unnamed_addr addrspace(200) constant [5 x i8], align 1
+@.str.7 = external dso_local unnamed_addr addrspace(200) constant [8 x i8], align 1
+@explore_fqdn.dtab = external dso_local addrspace(200) constant [4 x %1], align 16
+@.str.8 = external dso_local unnamed_addr addrspace(200) constant [6 x i8], align 1
+@.str.9 = external dso_local unnamed_addr addrspace(200) constant [4 x i8], align 1
+@.str.10 = external dso_local unnamed_addr addrspace(200) constant [4 x i8], align 1
+@.str.11 = external dso_local unnamed_addr addrspace(200) constant [6 x i8], align 1
+@.str.12 = external dso_local unnamed_addr addrspace(200) constant [12 x i8], align 1
+@.str.13 = external dso_local unnamed_addr addrspace(200) constant [11 x i8], align 1
+@.str.14 = external dso_local unnamed_addr addrspace(200) constant [3 x i8], align 1
+@.str.15 = external dso_local unnamed_addr addrspace(200) constant [3 x i8], align 1
+@.str.16 = external dso_local unnamed_addr addrspace(200) constant [3 x i8], align 1
+@.str.17 = external dso_local unnamed_addr addrspace(200) constant [2 x i8], align 1
+@.str.19 = external dso_local unnamed_addr addrspace(200) constant [6 x i8], align 1
+@.str.20 = external dso_local unnamed_addr addrspace(200) constant [15 x i8], align 1
+@.str.21 = external dso_local unnamed_addr addrspace(200) constant [13 x i8], align 1
+@default_dns_files = external dso_local addrspace(200) constant [3 x { i8 addrspace(200)*, i32 }], align 16
+@str = external dso_local unnamed_addr addrspace(200) constant [23 x i8], align 1
+@str.23 = external dso_local unnamed_addr addrspace(200) constant [23 x i8], align 1
+@str.24 = external dso_local unnamed_addr addrspace(200) constant [35 x i8], align 1
+; Function Attrs: nounwind uwtable
+define signext i32 @my_getaddrinfo(i8 addrspace(200)* %hostname, i8 addrspace(200)* %servname, %suspicious_type addrspace(200)* readonly %hints, %suspicious_type addrspace(200)* addrspace(200)* nocapture %res) local_unnamed_addr addrspace(200) #0 {
+entry:
+  %ai = alloca %suspicious_type, align 16, addrspace(200)
+  %ai_family = getelementptr inbounds %suspicious_type, %suspicious_type addrspace(200)* %ai, i64 0, i32 1
+  br label %if.end
+
+if.end:                                           ; preds = %entry
+  br label %if.end83
+
+if.end83:                                         ; preds = %if.end
+  switch i32 undef, label %sw.epilog96thread-pre-split [
+  ]
+
+sw.epilog96thread-pre-split:                      ; preds = %if.end83
+  br label %sw.epilog96
+
+sw.epilog96:                                      ; preds = %sw.epilog96thread-pre-split
+  switch i32 undef, label %if.end117 [
+  ]
+
+if.end117:                                        ; preds = %sw.epilog96
+  %tmp37 = bitcast %suspicious_type addrspace(200)* %ai to i8 addrspace(200)* addrspace(200)*
+  br label %for.body120.us
+
+for.body120.us:                                   ; preds = %for.inc152.us, %if.end117
+  store i8 addrspace(200)* undef, i8 addrspace(200)* addrspace(200)* %tmp37, align 16
+  %tmp41 = load i32, i32 addrspace(200)* %ai_family, align 4, !tbaa !0
+  %cmp123.us = icmp eq i32 %tmp41, undef
+  br label %for.inc152.us
+
+for.inc152.us:                                    ; preds = %for.body120.us
+  br label %for.body120.us
+}
+
+attributes #0 = { nounwind uwtable "correctly-rounded-divide-sqrt-fp-math"="false" "disable-tail-calls"="false" "frame-pointer"="all" "less-precise-fpmad"="false" "min-legal-vector-width"="0" "no-infs-fp-math"="false" "no-jump-tables"="false" "no-nans-fp-math"="false" "no-signed-zeros-fp-math"="false" "no-trapping-math"="false" "stack-protector-buffer-size"="8" "target-cpu"="beri" "target-features"="+beri,+cheri128,+chericap,+soft-float,-noabicalls,+cheri128,+cheri128,+cheri128,+cheri128,+cheri128,+cheri128" "unsafe-fp-math"="false" "use-soft-float"="true" }
+
+!0 = !{!1, !2, i64 4}
+!1 = !{!"addrinfo", !2, i64 0, !2, i64 4, !2, i64 8, !2, i64 12, !2, i64 16, !5, i64 32, !5, i64 48, !5, i64 64}
+!2 = !{!"int", !3, i64 0}
+!3 = !{!"omnipotent char", !4, i64 0}
+!4 = !{!"Simple C/C++ TBAA"}
+!5 = !{!"any pointer", !3, i64 0}
+```
+
+This can further be reduced using bugpoint and creduce since they also remove other things.
+Creduce does a textual reduction and despite the name (C-reduce) it also works well for other textual inputs (the --not-c flag speeds things up a bit).
+
+After bugpoint:
+```LLVM
+; RUN: opt -mcpu=cheri128 -mattr=+cheri128 -S -memdep -basicaa -gvn -o %s.gvn.withloads -debug -enable-pre=false -enable-load-pre=false -gvn-max-recurse-depth=2 -gvn-max-num-deps=2 -gvn-propagate-equality=false -gvn-process-loads=true %s
+source_filename = "reproducer.c"
+target datalayout = "E-m:e-pf200:128:128:128:64-i8:8:32-i16:16:32-i64:64-n32:64-S128-A200-P200-G200"
+target triple = "cheri-unknown-freebsd"
+
+%0 = type { i8, i8, [14 x i8] }
+%struct.eggs = type { i32, i32, i32, i32, i32, i8 addrspace(200)*, %0 addrspace(200)*, %struct.eggs addrspace(200)* }
+define void @baz() local_unnamed_addr addrspace(200) #0 {
+bb:
+  %tmp = alloca %struct.eggs, align 16, addrspace(200)
+  %tmp1 = getelementptr inbounds %struct.eggs, %struct.eggs addrspace(200)* %tmp, i64 0, i32 1
+  %tmp2 = bitcast %struct.eggs addrspace(200)* %tmp to i8 addrspace(200)* addrspace(200)*
+  store i8 addrspace(200)* undef, i8 addrspace(200)* addrspace(200)* %tmp2, align 16
+  %tmp3 = load i32, i32 addrspace(200)* %tmp1, align 4
+  %tmp4 = icmp eq i32 %tmp3, undef
+  unreachable
+}
+
+attributes #0 = { "use-soft-float"="true" }
+```
