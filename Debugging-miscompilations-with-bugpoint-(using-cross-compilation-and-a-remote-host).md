@@ -387,7 +387,7 @@ Therefore we run opt with `opt -S -memdep -basicaa -gvn` (and the various flags 
 Comparing the two outputs was interesting since, the -gvn-process-loads=true produced a `ptrtoint` LLVM instruction. `%4 = ptrtoint i8 addrspace(200)* %tmp776 to i64`.
 Based on prior experience with CHERI this can cause problems in various passes that assume integers and pointers are effectively the same thing. *SUSPICIOUS*. Maybe we have narrowed down the bug now?
 
-Even more suspiciously, the IR now also contains many `undef values: 
+Even more suspiciously, the IR now also contains many `undef` values: 
 ```LLVM
   br i1 undef, label %bb677, label %bb665 
   ; ...
@@ -400,3 +400,5 @@ Even more suspiciously, the IR now also contains many `undef values:
     i32 0, label %bb582
   ]
 ```
+
+To see where those undef values are being created I added a breakpoint in `UndefValue *UndefValue::get(Type *Ty)`
