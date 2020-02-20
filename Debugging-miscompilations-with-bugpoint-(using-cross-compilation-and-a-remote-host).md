@@ -1,3 +1,6 @@
+This is a short writeup of what I did in order to debug https://github.com/CTSRD-CHERI/llvm-project/issues/385
+Most of it should apply to any miscompilation bug, but later steps are specific to this particular miscompilation.
+
 # Step 1: Generate a reproducer
 
 First you will have to generate a reproducer (this does not need to be minimal since bugpoint will take care of that).
@@ -293,4 +296,51 @@ if __name__ == "__main__":
         LOG.write_text(str(e))
         sys.exit(0)  # not interesting test case, but should be debugged
 ```
+
+
+# Step 4: Look at the pass that causes the miscompilation
+
+In the example miscompilation (https://github.com/CTSRD-CHERI/llvm-project/issues/385), bugpoint reported that the pass causing the miscompilation is GVN.
+
+## Step 4a: Pass commandline flags to disable parts of the affected pass
+Many LLVM passes have internal options (grep for `cl::opt<`) that can be used to change the behaviour of the optimization pass.
+Looking at GVN.cpp, I saw there are various boolean flags that are true by default and some integer recursion depth flags.
+As a first step I therefore extended the Makefile to pass `-mllvm` flags that disable those parts of GVN:
+```
+CFLAGS+=-mllvm -enable-pre=false
+CFLAGS+=-mllvm -enable-load-pre=false
+CFLAGS+=-mllvm -enable-gvn-memdep=false
+CFLAGS+=-mllvm -gvn-max-recurse-depth=0
+CFLAGS+=-mllvm -gvn-max-num-deps=0
+```
+None of these had an effect on the resulting miscompilation, so that means I had to modify GVN for finer-grained control.
+
+## Step 4b: Add flags to disable parts of the pass
+To see what transforms are being performed by GVN I added `-mllvm -stats`. [This flag dumps the value of all LLVM statistics counters](http://llvm.org/docs/ProgrammersManual.html#the-statistic-class-stats-option) on exit (I believe it's only available with assertions enabled builds of LLVM).
+To see which statistics are available you can search for `STATISTIC(` in LLVM.
+These statistics can either be dumped on stderr, or to a file in JSON format (`-Xclang -stats-file=/path/to/file`)
+
+GVN defines various statistics and the following was printed by the broken reproducer:
+```
+    2 gvn                          - Number of blocks merged
+    6 gvn                          - Number of equalities propagated
+   74 gvn                          - Number of instructions deleted
+    4 gvn                          - Number of loads deleted
+   58 gvn                          - Number of instructions simplified
+```
+
+I then checked the GVN pass to see where those statistics are being incremented and add some new flags to GVN to skip those parts of GVN:
+
+`-mllvm -gvn-propagate-equality=false` to skip `GVN::propagateEquality(...)`
+`-mllvm -gvn-process-loads=false` to skip `GVN::processLoad(LoadInst *L)`
+
+## Step 4c: Finding the culprit
+
+After adding these flags, it turned out that `-O2` (with the GVN flags listed above) and `-mllvm -gvn-process-loads=false` was succeeding, but `-mllvm -gvn-process-loads=true` produced the wrong output.
+Therefore, we now know that the miscompilation is in `GVN::processLoad(LoadInst *L)` (or at least that a transformation is happening there that exposes a bug in a later pass).
+
+
+
+
+## Step 4c: Find out what is being changed
 
