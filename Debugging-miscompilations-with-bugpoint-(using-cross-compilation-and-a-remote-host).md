@@ -401,4 +401,15 @@ Even more suspiciously, the IR now also contains many `undef` values:
   ]
 ```
 
-To see where those undef values are being created I added a breakpoint in `UndefValue *UndefValue::get(Type *Ty)`
+In the debug output we also see `GVN removed:   %tmp401 = tail call i64 @llvm.cheri.cap.diff.i64(i8 addrspace(200)* %tmp332, i8 addrspace(200)* bitcast ([4 x { i32, i32, i32, i32, i8 addrspace(200)*, i8 addrspace(200)*, i32 }] addrspace(200)* @global.6 to i8 addrspace(200)*))`
+
+The `@llvm.cheri.cap.diff.i64` intrinsic is used for pointer subtraction, so removing that could also be the source of the miscompilation. However, often this is perfectly reasonable to remove (e.g. all users are dead) so it's not the most likely problem.
+
+## Follow the ptrint lead:
+
+To see where the ptrtoint is being created, I set a breakpoint in the two constructors of `PtrToIntInst`
+
+## False alarm :(
+
+Turns out the problem here was caused by me compiling CHERI128 LLVM IR with an opt assume 256-bit capabilities. As by that time the IR has already encoded various assumptions, the resulting output is clearly invalid.
+Back to step 7.
