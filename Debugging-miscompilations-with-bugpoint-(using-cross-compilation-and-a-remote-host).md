@@ -341,6 +341,31 @@ Therefore, we now know that the miscompilation is in `GVN::processLoad(LoadInst 
 
 
 
+# Step 5: See if the bug is in GVN or later in the pipeline
 
-## Step 4c: Find out what is being changed
+Now that we have narrowed down the culprit to a rather small difference, we can try to compile the (good and broken) IR after that pass with -O0 to see if it still reproduces.
+I added the Makefile targets `run-reproducer-optnone-after-good-pass` and `reproducer-optnone-after-broken-pass`
+to validate this:
 
+First, I generate LLVM IR for both the good and the bad case, by telling clang to stop after the GVN pass. This can be done by adding `-mllvm -stop-after=gvn -emit-llvm` flag.
+I then compile the resulting two IR files with clang -O0 to see if the bug is in GVN or if it exposes a bug in a later pass.
+If the resulting IR compiled at O0 crashes in the `-mllvm -gvn-process-loads=true` case and succeeds with `-mllvm -gvn-process-loads=false`, this almost certainly means that the transform made by GVN is incorrect. If not, it means the transform exposes a later optimization opportunity that may be incorrect.
+
+```Makefile
+broken-reproducer-after-gvn.ll: reproducer.c Makefile
+	$(CC) $(CFLAGS) $(BROKEN_OPTFLAGS) -S -fverbose-asm -mllvm -stop-after=gvn -emit-llvm -o $@ reproducer.c
+good-reproducer-after-gvn.ll:  reproducer.c Makefile
+	$(CC) $(CFLAGS) $(GOOD_OPTFLAGS) -S -fverbose-asm -mllvm -stop-after=gvn -emit-llvm -o $@ reproducer.c
+reproducer-optnone-after-good-pass.exe: good-reproducer-after-gvn.ll
+	$(CC) $(CFLAGS) -O0 -o $@ -x ir $<
+reproducer-optnone-after-broken-pass.exe: broken-reproducer-after-gvn.ll
+	$(CC)  $(CFLAGS) -O0 -o $@ -x ir $<
+```
+
+# Step 6: We have really found the broken pass
+In my case, compiling and running `broken-reproducer-after-gvn.ll` with -O0 compilation was broken and the good reproducer passed. Therefore, we now know that the bug is indeed in GVN.
+
+# Step 7: Look at LLVM IR differences
+
+Time to stare at some LLVM IR in a diff viewer (I use CLion, which I find works a lot better than a simple `diff -u`).
+Unfortunately the diff was still huge and I couldn't see anything obviously wrong. Time to go back to step 4b to further narrow down the miscompilation.
