@@ -369,3 +369,34 @@ In my case, compiling and running `broken-reproducer-after-gvn.ll` with -O0 comp
 
 Time to stare at some LLVM IR in a diff viewer (I use CLion, which I find works a lot better than a simple `diff -u`).
 Unfortunately the diff was still huge and I couldn't see anything obviously wrong. Time to go back to step 4b to further narrow down the miscompilation.
+
+# Step 8: Since it was inconclusive, try the bugpoint reduced testcase
+Earlier, bugpoint produced a LLVM bitcode reproducer that contained a smaller test case.
+As this file is in binary format, I use `llvm-dis -o foo.ll` to turn it into textual IR, that I then use for a LLVM LIT (TODO: add link) testcase.
+
+Note: we can't just run GVN with opt since it will be missing the memory dependency analysis and alias analysis results that are needed for many transformations.
+Therefore we run opt with `opt -S -memdep -basicaa -gvn` (and the various flags to disable parts of GVN)
+```
+; RUN: opt -S -memdep -basicaa -gvn -o %s.gvn.noloads %s.instnamed -debug -enable-pre=false -enable-load-pre=false -gvn-max-recurse-depth=2 -gvn-max-num-deps=2 -gvn-propagate-equality=false -gvn-process-loads=false
+; RUN: opt -S -memdep -basicaa -gvn -o %s.gvn.withloads %s.instnamed -debug -enable-pre=false -enable-load-pre=false -gvn-max-recurse-depth=2 -gvn-max-num-deps=2 -gvn-propagate-equality=false -gvn-process-loads=true
+
+; Bugpoint-generated IR here:
+; ....
+```
+
+Comparing the two outputs was interesting since, the -gvn-process-loads=true produced a `ptrtoint` LLVM instruction. `%4 = ptrtoint i8 addrspace(200)* %tmp776 to i64`.
+Based on prior experience with CHERI this can cause problems in various passes that assume integers and pointers are effectively the same thing. *SUSPICIOUS*. Maybe we have narrowed down the bug now?
+
+Even more suspiciously, the IR now also contains many `undef values: 
+```LLVM
+  br i1 undef, label %bb677, label %bb665 
+  ; ...
+  %tmp763 = phi %2 addrspace(200)* [ %tmp658, %bb665 ], [ undef, %bb671.bb762_crit_edge ], [ %tmp658, %bb683 ], [ %tmp658, %bb689 ], [ %tmp658, %bb701 ], [ %tmp658, %bb707 ], [ %tmp658, %bb729 ], [ %tmp658, %bb733 ], [ %tmp658, %bb738 ], [ null, %bb752 ], [ %tmp753, %bb756 ]
+  %tmp764 = phi i32 [ %tmp657, %bb665 ], [ undef, %bb671.bb762_crit_edge ], [ %tmp657, %bb683 ], [ %tmp657, %bb689 ], [ %tmp657, %bb701 ], [ %tmp657, %bb707 ], [ %tmp657, %bb729 ], [ %tmp657, %bb733 ], [ %tmp657, %bb738 ], [ %tmp748, %bb752 ], [ %tmp748, %bb756 ]
+  ; ...
+  switch i32 undef, label %bb588 [
+    i32 28, label %bb589
+    i32 2, label %bb581
+    i32 0, label %bb582
+  ]
+```
